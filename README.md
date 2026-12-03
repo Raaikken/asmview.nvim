@@ -27,6 +27,12 @@ parse_header:                      48 B
   directives, comments and code from other lines.
 - **Unsaved buffers work.** It compiles the buffer as it is now, so you do not
   need to save first.
+- **Live updates.** While the assembly window is open, every `:write` of the
+  source buffer recompiles. The selected range moves and grows with your
+  edits.
+- **Cursor sync.** Moving the cursor in the assembly window highlights the
+  source line that instruction came from, and scrolls the source window to it
+  if needed.
 - **`compile_commands.json` support.** For C and C++ it looks for a
   compilation database and reuses your project's real compiler, include paths,
   defines and flags.
@@ -83,6 +89,9 @@ vim.keymap.set("x", "<leader>a", ":AsmView<CR>", { desc = "View assembly" })
 The output goes to a scratch buffer (`filetype=asm`) in a vertical split. Later
 calls reuse the same window.
 
+The output follows the last range you ran `:AsmView` on. Saving that buffer
+refreshes the output, and closing the assembly window stops the updates.
+
 If nothing is shown, the compiler emitted no code for those lines. The code may
 have been optimised away or inlined into a caller, or the function is never
 called (for example a `static`/`inline` function, or a template that is never
@@ -107,6 +116,12 @@ require("asmview").setup({
 
   -- Intel syntax. Applies only to the built-in commands on an x86_64 host.
   intel = true,
+
+  -- Recompile when the source buffer is written (while the asm window is open)
+  live = true,
+
+  -- Highlight the source line under the cursor in the asm window
+  follow_cursor = true,
 
   -- Use compile_commands.json for C/C++ when one is found
   ccdb = {
@@ -139,6 +154,14 @@ require("asmview").setup({
   },
 })
 ```
+
+### Highlights
+
+| Group           | Default link | Used for                                         |
+| --------------- | ------------ | ------------------------------------------------ |
+| `AsmViewSource` | `Visual`     | Source line matching the cursor in the asm window |
+
+Stack usage marks use `DiagnosticOk`, `DiagnosticWarn` and `DiagnosticError`.
 
 ### Custom compilers
 
