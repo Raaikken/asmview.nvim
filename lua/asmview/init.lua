@@ -22,6 +22,14 @@ M.config = {
   intel = true, -- Intel syntax (x86 host compiler only)
   live = true, -- recompile when the source buffer is written
   follow_cursor = true, -- highlight the source line under the cursor in the asm window
+  window = {
+    float = false, -- true: floating window over the source window instead of a split
+    -- Float size as a fraction of the source window (0-1] or an absolute number of cells.
+    -- The float is anchored to the right edge of the source window.
+    width = 0.5,
+    height = 1,
+    border = nil, -- nil = 'winborder' (Neovim 0.11+), else any nvim_open_win border
+  },
   ccdb = {
     enabled = true,
     search_dirs = { ".", "build", "out", "cmake-build-debug", "cmake-build-release" },
@@ -98,13 +106,98 @@ local function sync_source()
   end
 end
 
-local function show_output(lines, marks, srcmap)
+-- Floating window config: the right part of `src_win`, sized by
+-- config.window.width/height (fractions of the source window, or cells).
+local function float_config(src_win)
+  local o = M.config.window
+  local border = o.border
+  if border == nil then
+    border = vim.o.winborder ~= "" and vim.o.winborder or "none"
+  end
+  local pad = (border == "none" or border == "") and 0 or 2
+
+  local W, H = vim.api.nvim_win_get_width(src_win), vim.api.nvim_win_get_height(src_win)
+  local function size(v, total)
+    local n = v <= 1 and math.floor(total * v) or math.floor(v)
+    return math.max(1, math.min(n, total) - pad)
+  end
+  local w, h = size(o.width, W), size(o.height, H)
+  return {
+    relative = "win",
+    win = src_win,
+    row = 0,
+    col = W - w - pad,
+    width = w,
+    height = h,
+    border = border,
+  }
+end
+
+local function is_float(win)
+  return vim.api.nvim_win_get_config(win).relative ~= ""
+end
+
+-- Keep the float glued to its source window when windows are resized.
+vim.api.nvim_create_autocmd({ "WinResized", "VimResized" }, {
+  group = vim.api.nvim_create_augroup("asmview_float", { clear = true }),
+  callback = function()
+    local win = state.win
+    if not (win and vim.api.nvim_win_is_valid(win) and is_float(win)) then return end
+    local src_win = vim.api.nvim_win_get_config(win).win
+    if src_win and vim.api.nvim_win_is_valid(src_win) then
+      vim.api.nvim_win_set_config(win, float_config(src_win))
+    else
+      vim.api.nvim_win_close(win, true)
+    end
+  end,
+})
+
+-- A float whose source window closes would be left anchored to nothing.
+vim.api.nvim_create_autocmd("WinClosed", {
+  group = "asmview_float",
+  callback = function(args)
+    local win = state.win
+    if not (win and vim.api.nvim_win_is_valid(win) and is_float(win)) then return end
+    if vim.api.nvim_win_get_config(win).win == tonumber(args.match) then
+      vim.schedule(function()
+        if vim.api.nvim_win_is_valid(win) then vim.api.nvim_win_close(win, true) end
+      end)
+    end
+  end,
+})
+
+local function open_window(src_win, focus)
+  local float = M.config.window.float
+  local win = state.win
+  if win and vim.api.nvim_win_is_valid(win) and is_float(win) ~= float then
+    vim.api.nvim_win_close(win, true) -- the window style changed in config
+    win = nil
+  end
+
+  if not (win and vim.api.nvim_win_is_valid(win)) then
+    if float then
+      win = vim.api.nvim_open_win(state.buf, focus, float_config(src_win))
+    else
+      win = vim.api.nvim_open_win(state.buf, false, { split = "right", win = src_win })
+    end
+    state.win = win
+  else
+    vim.api.nvim_win_set_buf(win, state.buf)
+    if float then
+      vim.api.nvim_win_set_config(win, float_config(src_win))
+      if focus then vim.api.nvim_set_current_win(win) end
+    end
+  end
+end
+
+local function show_output(lines, marks, srcmap, src_win, focus)
   if not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) then
     state.buf = vim.api.nvim_create_buf(false, true)
     vim.bo[state.buf].filetype = "asm"
     vim.bo[state.buf].bufhidden = "hide"
     vim.api.nvim_create_autocmd("CursorMoved", { buffer = state.buf, callback = sync_source })
     vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { buffer = state.buf, callback = clear_source_hl })
+    vim.keymap.set("n", "q", "<cmd>close<CR>", { buffer = state.buf, nowait = true, desc = "Close asmview" })
   end
   state.srcmap = srcmap
   vim.bo[state.buf].modifiable = true
@@ -119,11 +212,8 @@ local function show_output(lines, marks, srcmap)
     })
   end
 
-  if not (state.win and vim.api.nvim_win_is_valid(state.win)) then
-    state.win = vim.api.nvim_open_win(state.buf, false, { split = "right", win = 0 })
-  else
-    vim.api.nvim_win_set_buf(state.win, state.buf)
-  end
+  if not vim.api.nvim_win_is_valid(src_win) then src_win = vim.api.nvim_get_current_win() end
+  open_window(src_win, focus)
   if vim.api.nvim_get_current_buf() == state.buf then sync_source() end
 end
 
@@ -333,7 +423,13 @@ end
 local run_id = 0
 
 function M.show(l1, l2, buf)
+  -- Live updates pass `buf`; only a user-run :AsmView moves focus to a float.
+  local focus = buf == nil and M.config.window.float
   buf = buf or vim.api.nvim_get_current_buf()
+  local src_win = vim.api.nvim_get_current_win()
+  if vim.api.nvim_win_get_buf(src_win) ~= buf then
+    src_win = vim.fn.win_findbuf(buf)[1] or src_win
+  end
   local ft = vim.bo[buf].filetype
   local src_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
   l2 = math.min(l2, #src_lines)
@@ -367,7 +463,7 @@ function M.show(l1, l2, buf)
       for _, m in ipairs(marks) do m.row = m.row + 1 end
       if srcmap then table.insert(srcmap, 1, false) end
     end
-    show_output(lines, marks, srcmap)
+    show_output(lines, marks, srcmap, src_win, focus)
   end
 
   local ok, err = pcall(vim.system, cmd, { text = true, cwd = cwd }, function(res)

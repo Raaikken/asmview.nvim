@@ -87,7 +87,12 @@ vim.keymap.set("x", "<leader>a", ":AsmView<CR>", { desc = "View assembly" })
 | `:%AsmView`       | Assembly for the whole file                    |
 
 The output goes to a scratch buffer (`filetype=asm`) in a vertical split. Later
-calls reuse the same window.
+calls reuse the same window. Press `q` in it to close it.
+
+With `window.float = true`, the output opens instead in a floating window over
+the right half of the source window, and the cursor moves into it. The float
+follows the source window when it is resized and closes with it. Saving the
+source buffer updates the float without moving the cursor.
 
 The output follows the last range you ran `:AsmView` on. Saving that buffer
 refreshes the output, and closing the assembly window stops the updates.
@@ -122,6 +127,17 @@ require("asmview").setup({
 
   -- Highlight the source line under the cursor in the asm window
   follow_cursor = true,
+
+  window = {
+    -- true: floating window over the source window instead of a vertical split
+    float = false,
+    -- Float size: a fraction of the source window (0-1] or a number of cells.
+    -- The float sits at the right edge of the source window.
+    width = 0.5,
+    height = 1,
+    -- nil uses 'winborder' (Neovim 0.11+); otherwise any nvim_open_win border
+    border = nil,
+  },
 
   -- Use compile_commands.json for C/C++ when one is found
   ccdb = {
