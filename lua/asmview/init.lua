@@ -4,10 +4,24 @@ local M = {}
 
 local is_x86 = vim.uv.os_uname().machine:match("x86_64") ~= nil
 local ns = vim.api.nvim_create_namespace("asmview")
+local src_hl_ns = vim.api.nvim_create_namespace("asmview_source_hl")
+local range_ns = vim.api.nvim_create_namespace("asmview_range")
+local live_group = vim.api.nvim_create_augroup("asmview_live", { clear = true })
+
+local function set_hl_defaults()
+  vim.api.nvim_set_hl(0, "AsmViewSource", { default = true, link = "Visual" })
+end
+set_hl_defaults()
+vim.api.nvim_create_autocmd("ColorScheme", {
+  group = vim.api.nvim_create_augroup("asmview_hl", { clear = true }),
+  callback = set_hl_defaults,
+})
 
 M.config = {
   opt_level = "2",
   intel = true, -- Intel syntax (x86 host compiler only)
+  live = true, -- recompile when the source buffer is written
+  follow_cursor = true, -- highlight the source line under the cursor in the asm window
   ccdb = {
     enabled = true,
     search_dirs = { ".", "build", "out", "cmake-build-debug", "cmake-build-release" },
@@ -50,14 +64,49 @@ end
 
 -- Output window ------------------------------------------------------------
 
-local state = { buf = nil, win = nil }
+-- buf/win: the asm output. src_buf: the buffer it was generated from.
+-- srcmap[row]: source line for that asm row, or false. range: extmark ids
+-- in src_buf marking the selection, so it follows edits.
+local state = { buf = nil, win = nil, src_buf = nil, srcmap = nil, range = nil }
 
-local function show_output(lines, marks)
+local function clear_source_hl()
+  if state.src_buf and vim.api.nvim_buf_is_valid(state.src_buf) then
+    vim.api.nvim_buf_clear_namespace(state.src_buf, src_hl_ns, 0, -1)
+  end
+end
+
+-- Highlight the source line behind the asm row under the cursor, and scroll
+-- the source window to it if it is off screen.
+local function sync_source()
+  clear_source_hl()
+  local src = state.src_buf
+  if not (M.config.follow_cursor and state.srcmap and src and vim.api.nvim_buf_is_valid(src)) then
+    return
+  end
+  local line = state.srcmap[vim.api.nvim_win_get_cursor(0)[1]]
+  if not line or line > vim.api.nvim_buf_line_count(src) then return end
+
+  vim.api.nvim_buf_set_extmark(src, src_hl_ns, line - 1, 0, { line_hl_group = "AsmViewSource" })
+  local tab = vim.api.nvim_get_current_tabpage()
+  for _, win in ipairs(vim.fn.win_findbuf(src)) do
+    if vim.api.nvim_win_get_tabpage(win) == tab then
+      if line < vim.fn.line("w0", win) or line > vim.fn.line("w$", win) then
+        vim.api.nvim_win_set_cursor(win, { line, 0 })
+      end
+      break
+    end
+  end
+end
+
+local function show_output(lines, marks, srcmap)
   if not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) then
     state.buf = vim.api.nvim_create_buf(false, true)
     vim.bo[state.buf].filetype = "asm"
     vim.bo[state.buf].bufhidden = "hide"
+    vim.api.nvim_create_autocmd("CursorMoved", { buffer = state.buf, callback = sync_source })
+    vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { buffer = state.buf, callback = clear_source_hl })
   end
+  state.srcmap = srcmap
   vim.bo[state.buf].modifiable = true
   vim.api.nvim_buf_set_lines(state.buf, 0, -1, false, lines)
   vim.bo[state.buf].modifiable = false
@@ -75,22 +124,24 @@ local function show_output(lines, marks)
   else
     vim.api.nvim_win_set_buf(state.win, state.buf)
   end
+  if vim.api.nvim_get_current_buf() == state.buf then sync_source() end
 end
 
 -- Assembly filtering -------------------------------------------------------
 
 -- Keep only instructions whose .loc points at lines l1..l2 of our source.
 -- Also returns the function labels that were emitted (with their row) and
--- every function that contributed code to the selection.
+-- every function that contributed code to the selection, and a map from
+-- output row to source line (false for labels).
 local function filter(asm, src_name, l1, l2, src_lines)
-  local files, out, pending = {}, {}, {}
+  local files, out, pending, map = {}, {}, {}, {}
   local labels, used, seen = {}, {}, {}
   local cur, last, func
 
   for _, line in ipairs(asm) do
     local fnum, rest = line:match("^%s*%.file%s+(%d+)%s+(.*)$")
     local lf, ll = line:match("^%s*%.loc%s+(%d+)%s+(%d+)")
-    local label = line:match("^([%w_.$@]+):")
+    local label = line:match("^([%w_.$@]+):") or line:match('^"([^"]+)":') -- GCC 16+ quotes symbols
 
     if fnum then
       if rest:find(src_name, 1, true) then files[fnum] = true end
@@ -107,6 +158,7 @@ local function filter(asm, src_name, l1, l2, src_lines)
     elseif cur and cur >= l1 and cur <= l2 then
       for _, p in ipairs(pending) do
         table.insert(out, p.text)
+        table.insert(map, false)
         if p.func then table.insert(labels, { row = #out, func = p.func }) end
       end
       pending = {}
@@ -116,14 +168,16 @@ local function filter(asm, src_name, l1, l2, src_lines)
       end
       if cur ~= last then
         table.insert(out, ("; %d: %s"):format(cur, vim.trim(src_lines[cur] or "")))
+        table.insert(map, cur)
         last = cur
       end
       table.insert(out, line)
+      table.insert(map, cur)
     else
       pending = {}
     end
   end
-  return out, labels, used
+  return out, labels, used, map
 end
 
 -- Stack usage (.su files) ---------------------------------------------------
@@ -239,14 +293,53 @@ local function resolve_command(buf, ft, src, out)
   return cmd, cwd, note
 end
 
+-- Live updates -------------------------------------------------------------
+
+-- Remember the selection as extmarks (so it follows edits) and recompile
+-- whenever the source buffer is written while the asm window is open.
+local function track(buf, l1, l2)
+  if state.src_buf ~= buf then
+    clear_source_hl()
+    if state.src_buf and vim.api.nvim_buf_is_valid(state.src_buf) then
+      vim.api.nvim_buf_clear_namespace(state.src_buf, range_ns, 0, -1)
+    end
+  end
+  state.src_buf = buf
+
+  vim.api.nvim_buf_clear_namespace(buf, range_ns, 0, -1)
+  local last = vim.api.nvim_buf_get_lines(buf, l2 - 1, l2, false)[1] or ""
+  state.range = {
+    vim.api.nvim_buf_set_extmark(buf, range_ns, l1 - 1, 0, { right_gravity = false }),
+    vim.api.nvim_buf_set_extmark(buf, range_ns, l2 - 1, #last, { right_gravity = true }),
+  }
+
+  vim.api.nvim_clear_autocmds({ group = live_group })
+  if not M.config.live then return end
+  vim.api.nvim_create_autocmd("BufWritePost", {
+    group = live_group,
+    buffer = buf,
+    callback = function()
+      if not (state.win and vim.api.nvim_win_is_valid(state.win)) then return end
+      local a = vim.api.nvim_buf_get_extmark_by_id(buf, range_ns, state.range[1], {})
+      local b = vim.api.nvim_buf_get_extmark_by_id(buf, range_ns, state.range[2], {})
+      if not (a[1] and b[1]) then return end
+      M.show(a[1] + 1, math.max(a[1], b[1]) + 1, buf)
+    end,
+  })
+end
+
 -- Entry point ----------------------------------------------------------------
 
-function M.show(l1, l2)
-  local buf = vim.api.nvim_get_current_buf()
+local run_id = 0
+
+function M.show(l1, l2, buf)
+  buf = buf or vim.api.nvim_get_current_buf()
   local ft = vim.bo[buf].filetype
   local src_lines = vim.api.nvim_buf_get_lines(buf, 0, -1, false)
+  l2 = math.min(l2, #src_lines)
+  l1 = math.min(l1, l2)
 
-  local ext = vim.fn.expand("%:e")
+  local ext = vim.fn.fnamemodify(vim.api.nvim_buf_get_name(buf), ":e")
   if ext == "" then ext = ft end
   if ext:match("^h") then ext = ft == "cpp" and "cpp" or "c" end -- compile headers as source, not PCH
 
@@ -262,13 +355,19 @@ function M.show(l1, l2)
     return vim.notify("asmview: no compiler configured for '" .. ft .. "'", vim.log.levels.WARN)
   end
 
-  local function finish(lines, marks)
+  track(buf, l1, l2)
+  run_id = run_id + 1
+  local id = run_id
+
+  local function finish(lines, marks, srcmap)
+    if id ~= run_id then return end -- a newer run has started; drop this result
     marks = marks or {}
     if note then
       table.insert(lines, 1, note)
       for _, m in ipairs(marks) do m.row = m.row + 1 end
+      if srcmap then table.insert(srcmap, 1, false) end
     end
-    show_output(lines, marks)
+    show_output(lines, marks, srcmap)
   end
 
   local ok, err = pcall(vim.system, cmd, { text = true, cwd = cwd }, function(res)
@@ -280,7 +379,7 @@ function M.show(l1, l2)
         return finish(lines)
       end
 
-      local body, labels, used = filter(vim.fn.readfile(out), src_name, l1, l2, src_lines)
+      local body, labels, used, bodymap = filter(vim.fn.readfile(out), src_name, l1, l2, src_lines)
       local su = M.config.stack.enabled and read_su(tmpdir, cwd, src_name) or nil
       vim.fn.delete(tmpdir, "rf")
 
@@ -302,17 +401,24 @@ function M.show(l1, l2)
         end
       end
 
+      local srcmap = {}
+      for _ = 1, #header do table.insert(srcmap, false) end
+      vim.list_extend(srcmap, bodymap)
       local lines = vim.list_extend(header, body)
 
       local d = M.config.demangle[ft]
       if d and vim.fn.executable(d[1]) == 1 then
         vim.system(d, { stdin = table.concat(lines, "\n"), text = true }, function(r)
           vim.schedule(function()
-            finish(vim.split(r.stdout, "\n", { trimempty = true }), marks)
+            local demangled = vim.split(r.stdout or "", "\n", { trimempty = true })
+            if r.code ~= 0 or #demangled ~= #lines then
+              return finish(lines, marks, srcmap) -- keep row mappings intact
+            end
+            finish(demangled, marks, srcmap)
           end)
         end)
       else
-        finish(lines, marks)
+        finish(lines, marks, srcmap)
       end
     end)
   end)
