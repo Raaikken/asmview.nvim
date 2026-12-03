@@ -5,11 +5,13 @@ local M = {}
 local is_x86 = vim.uv.os_uname().machine:match("x86_64") ~= nil
 local ns = vim.api.nvim_create_namespace("asmview")
 local src_hl_ns = vim.api.nvim_create_namespace("asmview_source_hl")
+local asm_hl_ns = vim.api.nvim_create_namespace("asmview_asm_hl")
 local range_ns = vim.api.nvim_create_namespace("asmview_range")
 local live_group = vim.api.nvim_create_augroup("asmview_live", { clear = true })
 
 local function set_hl_defaults()
   vim.api.nvim_set_hl(0, "AsmViewSource", { default = true, link = "Visual" })
+  vim.api.nvim_set_hl(0, "AsmViewAsm", { default = true, link = "Visual" })
 end
 set_hl_defaults()
 vim.api.nvim_create_autocmd("ColorScheme", {
@@ -21,7 +23,9 @@ M.config = {
   opt_level = "2",
   intel = true, -- Intel syntax (x86 host compiler only)
   live = true, -- recompile when the source buffer is written
-  follow_cursor = true, -- highlight the source line under the cursor in the asm window
+  -- Highlight the matching lines in the other window as the cursor moves:
+  -- "both", "asm_to_source" (cursor in asm), "source_to_asm" (cursor in source) or "off"
+  sync_cursor = "both",
   window = {
     float = false, -- true: floating window over the source window instead of a split
     -- Float size as a fraction of the source window (0-1] or an absolute number of cells.
@@ -66,8 +70,17 @@ M.config = {
   },
 }
 
+local sync_modes = { both = true, asm_to_source = true, source_to_asm = true, off = true }
+
 function M.setup(opts)
   M.config = vim.tbl_deep_extend("force", M.config, opts or {})
+  local v = M.config.sync_cursor
+  if v == true then v = "both" elseif v == false then v = "off" end
+  if not sync_modes[v] then
+    vim.notify(("asmview: invalid sync_cursor %s, using \"both\""):format(vim.inspect(v)), vim.log.levels.WARN)
+    v = "both"
+  end
+  M.config.sync_cursor = v
 end
 
 -- Output window ------------------------------------------------------------
@@ -83,12 +96,30 @@ local function clear_source_hl()
   end
 end
 
--- Highlight the source line behind the asm row under the cursor, and scroll
--- the source window to it if it is off screen.
+local function clear_asm_hl()
+  if state.buf and vim.api.nvim_buf_is_valid(state.buf) then
+    vim.api.nvim_buf_clear_namespace(state.buf, asm_hl_ns, 0, -1)
+  end
+end
+
+-- dir: "asm_to_source" or "source_to_asm"
+local function sync_enabled(dir)
+  local v = M.config.sync_cursor
+  return v == "both" or v == dir
+end
+
+-- Scroll `win` so `line` is visible, if it is not already.
+local function reveal(win, line)
+  if line < vim.fn.line("w0", win) or line > vim.fn.line("w$", win) then
+    vim.api.nvim_win_set_cursor(win, { line, 0 })
+  end
+end
+
+-- Cursor in the asm window: highlight the source line behind that row.
 local function sync_source()
   clear_source_hl()
   local src = state.src_buf
-  if not (M.config.follow_cursor and state.srcmap and src and vim.api.nvim_buf_is_valid(src)) then
+  if not (sync_enabled("asm_to_source") and state.srcmap and src and vim.api.nvim_buf_is_valid(src)) then
     return
   end
   local line = state.srcmap[vim.api.nvim_win_get_cursor(0)[1]]
@@ -98,12 +129,29 @@ local function sync_source()
   local tab = vim.api.nvim_get_current_tabpage()
   for _, win in ipairs(vim.fn.win_findbuf(src)) do
     if vim.api.nvim_win_get_tabpage(win) == tab then
-      if line < vim.fn.line("w0", win) or line > vim.fn.line("w$", win) then
-        vim.api.nvim_win_set_cursor(win, { line, 0 })
-      end
+      reveal(win, line)
       break
     end
   end
+end
+
+-- Cursor in the source window: highlight every asm row generated from that line.
+local function sync_asm()
+  clear_asm_hl()
+  local win, buf = state.win, state.buf
+  if not (sync_enabled("source_to_asm") and state.srcmap and win and vim.api.nvim_win_is_valid(win)
+      and vim.api.nvim_win_get_buf(win) == buf) then
+    return
+  end
+  local line = vim.api.nvim_win_get_cursor(0)[1]
+  local first
+  for row, l in ipairs(state.srcmap) do
+    if l == line then
+      first = first or row
+      vim.api.nvim_buf_set_extmark(buf, asm_hl_ns, row - 1, 0, { line_hl_group = "AsmViewAsm" })
+    end
+  end
+  if first then reveal(win, first) end
 end
 
 -- Floating window config: the right part of `src_win`, sized by
@@ -214,7 +262,12 @@ local function show_output(lines, marks, srcmap, src_win, focus)
 
   if not vim.api.nvim_win_is_valid(src_win) then src_win = vim.api.nvim_get_current_win() end
   open_window(src_win, focus)
-  if vim.api.nvim_get_current_buf() == state.buf then sync_source() end
+  local cur = vim.api.nvim_get_current_buf()
+  if cur == state.buf then
+    sync_source()
+  elseif cur == state.src_buf then
+    sync_asm()
+  end
 end
 
 -- Assembly filtering -------------------------------------------------------
@@ -404,6 +457,8 @@ local function track(buf, l1, l2)
   }
 
   vim.api.nvim_clear_autocmds({ group = live_group })
+  vim.api.nvim_create_autocmd("CursorMoved", { group = live_group, buffer = buf, callback = sync_asm })
+  vim.api.nvim_create_autocmd({ "BufLeave", "WinLeave" }, { group = live_group, buffer = buf, callback = clear_asm_hl })
   if not M.config.live then return end
   vim.api.nvim_create_autocmd("BufWritePost", {
     group = live_group,

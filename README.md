@@ -30,9 +30,10 @@ parse_header:                      48 B
 - **Live updates.** While the assembly window is open, every `:write` of the
   source buffer recompiles. The selected range moves and grows with your
   edits.
-- **Cursor sync.** Moving the cursor in the assembly window highlights the
-  source line that instruction came from, and scrolls the source window to it
-  if needed.
+- **Two-way cursor sync.** Moving the cursor in the assembly window
+  highlights the source line that instruction came from. Moving it in the
+  source window highlights every instruction generated from that line. The
+  other window scrolls to the match if it is off screen.
 - **`compile_commands.json` support.** For C and C++ it looks for a
   compilation database and reuses your project's real compiler, include paths,
   defines and flags.
@@ -125,8 +126,13 @@ require("asmview").setup({
   -- Recompile when the source buffer is written (while the asm window is open)
   live = true,
 
-  -- Highlight the source line under the cursor in the asm window
-  follow_cursor = true,
+  -- Highlight matching lines in the other window as the cursor moves:
+  --   "both"          both directions
+  --   "asm_to_source" cursor in the asm window highlights the source line
+  --   "source_to_asm" cursor in the source window highlights the asm lines
+  --   "off"           no highlighting
+  -- true and false also work and mean "both" and "off".
+  sync_cursor = "both",
 
   window = {
     -- true: floating window over the source window instead of a vertical split
@@ -173,9 +179,10 @@ require("asmview").setup({
 
 ### Highlights
 
-| Group           | Default link | Used for                                         |
-| --------------- | ------------ | ------------------------------------------------ |
-| `AsmViewSource` | `Visual`     | Source line matching the cursor in the asm window |
+| Group           | Default link | Used for                                              |
+| --------------- | ------------ | ----------------------------------------------------- |
+| `AsmViewSource` | `Visual`     | Source line matching the cursor in the asm window     |
+| `AsmViewAsm`    | `Visual`     | Asm lines matching the cursor in the source window    |
 
 Stack usage marks use `DiagnosticOk`, `DiagnosticWarn` and `DiagnosticError`.
 
